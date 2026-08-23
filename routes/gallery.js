@@ -35,11 +35,10 @@ const wrapSearchResponse = (extensions) => {
 };
 
 /**
- * POST /gallery/search
- * Unified Search Endpoint
+ * Handles a unified search and returns normalized Marketplace-compatible entries.
+ * Keeping this logic separate lets /extensionquery delegate without re-entering the router.
  */
-router.post('/search', cacheMiddleware, async (req, res) => {
-    // Extract search query from the request body (VSCode sends a complex object)
+const handleSearch = async (req, res) => {
     const criteria = req.body.filters?.[0]?.criteria || [];
     const searchQuery = criteria.find(c => c.filterType === 10)?.value || '';
 
@@ -48,40 +47,39 @@ router.post('/search', cacheMiddleware, async (req, res) => {
     }
 
     try {
-        // 1. Fetch results in parallel
         const [marketplaceResults, openvsxResults] = await Promise.all([
             marketplaceService.searchExtensions(searchQuery),
             openvsxService.searchExtensions(searchQuery)
         ]);
-
-        // 2. Normalize and flatten results
         const normalizedMarketplace = marketplaceResults
             .map(normalizeMarketplaceExtension)
-            .filter(ext => ext !== null);
-
+            .filter(Boolean);
         const normalizedOpenVSX = openvsxResults
             .map(normalizeOpenVSXExtension)
-            .filter(ext => ext !== null);
+            .filter(Boolean);
+        const finalExtensions = aggregateAndDeduplicate([
+            ...normalizedMarketplace,
+            ...normalizedOpenVSX
+        ]);
 
-        // 3. Aggregate, deduplicate, and prioritize
-        const allExtensions = [...normalizedMarketplace, ...normalizedOpenVSX];
-        const finalExtensions = aggregateAndDeduplicate(allExtensions);
-
-        // 4. Wrap and send response
-        const finalResponse = wrapSearchResponse(finalExtensions.map(ext => ext.raw)); // Send back the raw, normalized data for now
-
-        // 5. Cache the result
+        // The normalized object is the compatibility boundary. Raw registry
+        // objects have different schemas and must not leak through this API.
+        const finalResponse = wrapSearchResponse(finalExtensions);
         if (req.cacheKey) {
             cache.set(req.cacheKey, finalResponse);
         }
-
-        res.json(finalResponse);
-
+        return res.json(finalResponse);
     } catch (error) {
         console.error('Error in unified search:', error.message);
-        res.status(500).json({ message: 'Internal Server Error during search' });
+        return res.status(500).json({ message: 'Internal Server Error during search' });
     }
-});
+};
+
+/**
+ * POST /gallery/search
+ * Unified Search Endpoint
+ */
+router.post('/search', cacheMiddleware, handleSearch);
 
 /**
  * POST /gallery/extensionquery
@@ -93,14 +91,9 @@ router.post('/extensionquery', cacheMiddleware, async (req, res) => {
     const extensionNameCriteria = criteria.find(c => c.filterType === 7);
 
     if (!extensionNameCriteria) {
-        // Fallback to search if no specific extension name is provided
-        return router.handle(req, res, () => {
-            // This is a hack to call the search route from within the detail route
-            // In a real app, we'd refactor the search logic into a shared function.
-            // For now, we'll just return an error or an empty result.
-            console.log('Extension query without filterType 7, treating as search fallback is not implemented.');
-            return res.json(wrapSearchResponse([]));
-        });
+        // VS Code also sends search-shaped requests to /extensionquery. Delegate
+        // directly to the shared handler instead of re-entering the router.
+        return handleSearch(req, res);
     }
 
     const [publisher, name] = extensionNameCriteria.value.split('.');
@@ -112,13 +105,16 @@ router.post('/extensionquery', cacheMiddleware, async (req, res) => {
     try {
         // 1. Try Microsoft Marketplace first (prioritization)
         let extension = await marketplaceService.getExtensionDetails(publisher, name);
+        if (extension) {
+            extension = normalizeMarketplaceExtension(extension);
+        }
 
         if (!extension) {
             // 2. Fallback to Open VSX
             const openvsxExt = await openvsxService.getExtensionDetails(publisher, name);
             if (openvsxExt) {
-                // Normalize Open VSX result to Marketplace schema for compatibility
-                extension = normalizeOpenVSXExtension(openvsxExt).raw; // Use raw for full compatibility
+                // Normalize Open VSX result to the compatibility schema.
+                extension = normalizeOpenVSXExtension(openvsxExt);
             }
         }
 
